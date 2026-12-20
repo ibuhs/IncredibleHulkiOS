@@ -4,6 +4,8 @@
 
 ReXGlue translates the game's executable. The app reads levels, movies and sound from the player's own disc image. This repository contains the build scripts, host code and patches. Keep the image, generated sources, compiled app, signing material and shader recordings private.
 
+The game is also in [Xenith](https://github.com/ibuhs/Xenith), one app for all of these ports.
+
 ## Contents
 
 [Status](#status) · [How it works](#how-it-works) · [What you need](#what-you-need) · [Build](#build) · [Install and run](#install-and-run) · [Controls](#controls-hud-and-settings) · [Performance](#performance) · [Technical notes](#technical-notes) · [Repository layout](#repository-layout) · [License](#license)
@@ -13,6 +15,7 @@ ReXGlue translates the game's executable. The app reads levels, movies and sound
 | Area | Observed behavior |
 | --- | --- |
 | macOS | Logos, movies, title, menus, a new game through the first mission, open-world Manhattan, and a save continued after a relaunch. All 80 missions of the game's own list and the six levels, the multiplayer arenas included, were opened and played for about a minute each by a script |
+| Xenith on macOS | Started twice in one process with Assassin's Creed III in between. Each start returned to the library |
 | iPhone Duo | Installed with its disc image; not opened |
 | Disc | The executable's hash verified |
 
