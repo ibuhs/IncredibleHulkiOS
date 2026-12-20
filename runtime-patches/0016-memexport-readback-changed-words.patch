@@ -1,0 +1,155 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 5ee23a2..6d1a937 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3892,6 +3892,38 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+     }
+   }
+ 
++  DestroyMemexportBeforeBuffer();
++  if (IsReadbackMemexportEnabled() && !memexport_ranges_.empty() &&
++      !GetXenosSettings().readback_memexport_fast.Get()) {
++    // A memexport range covers every element the draw could write, and a draw usually writes far
++    // fewer. Keep the ranges as they are before the draw, so the readback returns only the data
++    // that the draw changed and leaves the rest of guest memory alone.
++    u32 memexport_before_size = 0;
++    for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
++      memexport_before_size += memexport_range.size_bytes;
++    }
++    if (memexport_before_size &&
++        gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
++            GetVulkanDevice(), memexport_before_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++            gpu::vulkan::objects::MemoryPurpose::kReadback, memexport_before_buffer_,
++            memexport_before_memory_, &memexport_before_memory_type_,
++            &memexport_before_memory_size_)) {
++      shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
++      SubmitBarriers(true);
++      u32 memexport_before_offset = 0;
++      for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
++        VkBufferCopy memexport_before_region = {};
++        memexport_before_region.srcOffset = memexport_range.base_address_dwords << 2;
++        memexport_before_region.dstOffset = memexport_before_offset;
++        memexport_before_region.size = memexport_range.size_bytes;
++        deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->GetBuffer(),
++                                                 memexport_before_buffer_, 1,
++                                                 &memexport_before_region);
++        memexport_before_offset += memexport_range.size_bytes;
++      }
++    }
++  }
++
+   ScratchBufferAcquisition guest_dma_index_scratch_buffer;
+   if (primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA &&
+@@ -4009,6 +4041,20 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   return true;
+ }
+ 
++void VulkanCommandProcessor::DestroyMemexportBeforeBuffer() {
++  if (memexport_before_buffer_ == VK_NULL_HANDLE) {
++    return;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  // A draw that failed after the copy was recorded may still have it queued.
++  AwaitAllQueueOperationsCompletion();
++  dfn.vkDestroyBuffer(vulkan_device->GetDevice(), memexport_before_buffer_, nullptr);
++  dfn.vkFreeMemory(vulkan_device->GetDevice(), memexport_before_memory_, nullptr);
++  memexport_before_buffer_ = VK_NULL_HANDLE;
++  memexport_before_memory_ = VK_NULL_HANDLE;
++}
++
+ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
+   if (!total_size || memexport_ranges_.empty()) {
+     return true;
+@@ -4045,6 +4091,11 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size)
+   PushBufferMemoryBarrier(readback_buffer, 0, total_size, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_HOST_READ_BIT);
++  if (memexport_before_buffer_ != VK_NULL_HANDLE) {
++    PushBufferMemoryBarrier(memexport_before_buffer_, 0, total_size,
++                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
++  }
+ 
+   if (!AwaitAllQueueOperationsCompletion()) {
+     REXGPU_ERROR("Failed to await completion of Vulkan memexport readback");
+@@ -4075,18 +4126,59 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size)
+     dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_memory_range);
+   }
+ 
++  void* before_mapping = nullptr;
++  if (memexport_before_buffer_ != VK_NULL_HANDLE &&
++      dfn.vkMapMemory(device, memexport_before_memory_, 0, VK_WHOLE_SIZE, 0, &before_mapping) ==
++          VK_SUCCESS &&
++      !(vulkan_device->GetMemoryTypes().host_coherent &
++        (static_cast<u32>(1) << memexport_before_memory_type_))) {
++    VkMappedMemoryRange before_memory_range = {};
++    before_memory_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++    before_memory_range.memory = memexport_before_memory_;
++    before_memory_range.offset = 0;
++    before_memory_range.size =
++        std::min(rex::RoundUpNonZero(static_cast<VkDeviceSize>(total_size),
++                                     vulkan_device->GetProperties().nonCoherentAtomSize),
++                 memexport_before_memory_size_);
++    dfn.vkInvalidateMappedMemoryRanges(device, 1, &before_memory_range);
++  }
++
+   const u8* readback_bytes = reinterpret_cast<const u8*>(readback_mapping);
++  const u8* before_bytes = reinterpret_cast<const u8*>(before_mapping);
+   for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
+     if (u8* memexport_destination =
+             GetPhysicalForWrite(physical_memory_, memexport_range.base_address_dwords << 2,
+                                 memexport_range.size_bytes)) {
+-      std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
++      if (before_bytes) {
++        // Memexport writes whole 32-bit words. The guest may have changed the others since the
++        // range was uploaded, so only the words that the draw changed go back.
++        for (u32 offset = 0; offset + sizeof(u32) <= memexport_range.size_bytes;
++             offset += sizeof(u32)) {
++          if (std::memcmp(readback_bytes + offset, before_bytes + offset, sizeof(u32))) {
++            std::memcpy(memexport_destination + offset, readback_bytes + offset, sizeof(u32));
++          }
++        }
++      } else {
++        std::memcpy(memexport_destination, readback_bytes, memexport_range.size_bytes);
++      }
+     }
+     readback_bytes += memexport_range.size_bytes;
++    if (before_bytes) {
++      before_bytes += memexport_range.size_bytes;
++    }
++  }
++  if (before_mapping) {
++    dfn.vkUnmapMemory(device, memexport_before_memory_);
+   }
+   dfn.vkUnmapMemory(device, readback_memory);
+   dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
+   dfn.vkFreeMemory(device, readback_memory, nullptr);
++  if (memexport_before_buffer_ != VK_NULL_HANDLE) {
++    dfn.vkDestroyBuffer(device, memexport_before_buffer_, nullptr);
++    dfn.vkFreeMemory(device, memexport_before_memory_, nullptr);
++    memexport_before_buffer_ = VK_NULL_HANDLE;
++    memexport_before_memory_ = VK_NULL_HANDLE;
++  }
+   return true;
+ }
+ 
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 94c194b..632a88c 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -813,6 +813,13 @@ class VulkanCommandProcessor : public CommandProcessor {
+   SPIRVShaderTranslator::SystemConstants system_constants_;
+ 
+   std::vector<draw_state::MemExportRange> memexport_ranges_;
++  // Contents of the memexport ranges before the current draw, for the full readback path to tell
++  // which data the draw wrote.
++  VkBuffer memexport_before_buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory memexport_before_memory_ = VK_NULL_HANDLE;
++  u32 memexport_before_memory_type_ = UINT32_MAX;
++  VkDeviceSize memexport_before_memory_size_ = 0;
++  void DestroyMemexportBeforeBuffer();
+ };
+ 
+ }  // namespace rex::gpu::vulkan

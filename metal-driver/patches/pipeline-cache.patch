@@ -1,0 +1,204 @@
+--- a/src/xenia/gpu/metal/metal_pipeline_cache.cc
++++ b/src/xenia/gpu/metal/metal_pipeline_cache.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/gpu/metal/metal_pipeline_cache.h"
+ 
++#include <malloc/malloc.h>
+ #include <dispatch/dispatch.h>
+ #include <pthread/qos.h>
+ #include <algorithm>
+@@ -814,9 +815,21 @@
+   return true;
+ }
+ 
++namespace {
++// Set while a draw that already has a pipeline to use asks for a more exact
++// one: that build goes to the compile threads even with
++// async_shader_compilation off, as nothing waits for it.
++thread_local bool t_build_behind_draw = false;
++struct BuildBehindDraw {
++  BuildBehindDraw() { t_build_behind_draw = true; }
++  ~BuildBehindDraw() { t_build_behind_draw = false; }
++};
++}  // namespace
++
+ bool MetalPipelineCache::EnqueuePipelineCompilation(
+     const PipelineCompileRequest& request) {
+-  if (!cvars::async_shader_compilation || !creation_queue_.has_threads()) {
++  if ((!cvars::async_shader_compilation && !t_build_behind_draw) ||
++      !creation_queue_.has_threads()) {
+     return false;
+   }
+   // A vertex shader that bakes only has no vertex_function until
+@@ -1198,15 +1211,27 @@
+   baked_libraries_.push_back(library);
+   return function;
+ }
++
++namespace {
++// The SPIR-V of a translation is protected, with nothing to let go of it.
++struct TranslatedBinaryAccess : public Shader::Translation {
++  static std::vector<uint8_t>& Get(Shader::Translation& translation) {
++    return translation.*(&TranslatedBinaryAccess::translated_binary_);
++  }
++};
++}  // namespace
+ 
+ bool MetalPipelineCache::EnsureBakeSpirv(
+     const MetalShader::MetalTranslation* translation) {
+-  if (!translation->is_translated()) {
++  {
+     // Only a translation TranslateAndCompileHostShader made ready from the
+-    // library cache gets here untranslated, and that took the claim. Compile
+-    // requests see the translation through const; it is the shader's own.
++    // library cache, or one whose SPIR-V was released after the stored
++    // pipelines were built, gets here without it, and the claim is taken.
++    // Compile requests see the translation through const; it is the shader's
++    // own.
+     std::lock_guard<std::mutex> lock(bake_translate_mutex_);
+-    if (!translation->is_translated()) {
++    if (!translation->is_translated() ||
++        (translation->is_valid() && translation->translated_binary().empty())) {
+       auto translator = guest_spirv_shader_cache_->CreateWorkerTranslator();
+       TranslateClaimedSpirv(
+           const_cast<MetalShader::MetalTranslation*>(translation), *translator);
+@@ -2094,6 +2119,8 @@
+   // load instead of being built again (see MetalShaderLibraryCache and
+   // MetalPipelineArchive).
+   JoinPipelineArchiveSave();
++  std::filesystem::path library_cache_path;
++  std::string library_cache_fingerprint;
+   {
+     const std::filesystem::path title_local_root =
+         GetShaderStorageLocalRoot(cache_root) / "metal" /
+@@ -2110,8 +2137,9 @@
+                     spirv_translator_native_2x_msaa_,
+                     spirv_translator_resolution_scale_x_,
+                     spirv_translator_resolution_scale_y_));
+-    shader_library_cache_.Open(title_local_root / "shader_libraries.bin",
+-                               fingerprint);
++    library_cache_path = title_local_root / "shader_libraries.bin";
++    library_cache_fingerprint = fingerprint;
++    shader_library_cache_.Open(library_cache_path, library_cache_fingerprint);
+     // The archive outlives builds and settings: Metal finds a pipeline in it
+     // only for the same descriptor and functions, the functions by the hash of
+     // their bitcode (spirv2air writes it), so a changed translation misses and
+@@ -2208,7 +2236,51 @@
+                              async_compile_awaiters_;
+     storage_stats_stored_ = stored_descriptions.size();
+   }
+-  CreateStoredPipelines(stored_descriptions);
++  // A pipeline compiled here keeps its code in the app's memory (2 GB for a
++  // store of twelve thousand), one loaded from the archive is mapped from its
++  // file. While the caller waits, build in batches, save each to the archive
++  // and let it go, then load them all from there below.
++  constexpr size_t kStoredPipelinesPerBatch = 2000;
++  constexpr uint32_t kSaveAndReloadMinimum = 500;
++  bool reload_from_archive = false;
++  if (blocking) {
++    for (size_t begin = 0; begin < stored_descriptions.size();
++         begin += kStoredPipelinesPerBatch) {
++      const size_t end = std::min(begin + kStoredPipelinesPerBatch,
++                                  stored_descriptions.size());
++      CreateStoredPipelines(std::vector<PipelineStoredDescription>(
++          stored_descriptions.begin() + begin,
++          stored_descriptions.begin() + end));
++      AwaitAsyncCompiles();
++      if (pipeline_archive_.unsaved_additions() < kSaveAndReloadMinimum) {
++        continue;
++      }
++      pipeline_archive_.Save();
++      archive_saved_ticks_ = xe::Clock::QueryHostTickCount();
++      reload_from_archive = true;
++      // No draw has been made yet, so nothing else refers to these.
++      {
++        std::lock_guard<std::mutex> lock(async_compile_mutex_);
++        for (auto& [key, pso] : async_pipeline_cache_) {
++          if (pso) {
++            pso->release();
++          }
++        }
++        async_pipeline_cache_.clear();
++      }
++      std::lock_guard<std::mutex> lock(specialized_functions_mutex_);
++      for (auto& [key, function] : specialized_functions_) {
++        function->release();
++      }
++      specialized_functions_.clear();
++      for (MTL::Library* library : baked_libraries_) {
++        library->release();
++      }
++      baked_libraries_.clear();
++    }
++  } else {
++    CreateStoredPipelines(stored_descriptions);
++  }
+   compile_activity.storage_empty = stored_descriptions.empty();
+   {
+     // Every stored pipeline the compile threads will build is queued now. They
+@@ -2225,6 +2297,28 @@
+     // The caller is waiting on this, so finish rather than leaving the compile
+     // threads to race the guest's first draws.
+     AwaitAsyncCompiles();
++    if (reload_from_archive) {
++      // The SPIR-V the functions were compiled from (1.1 GB for 7,500
++      // translations). They load from the library cache from now on, and
++      // EnsureBakeSpirv translates again for a constant set that is new.
++      // The cache only looks up what was in its file when it was opened.
++      shader_library_cache_.Open(library_cache_path,
++                                 library_cache_fingerprint);
++      for (auto& [hash, shader] : guest_shader_cache_) {
++        for (const auto& [modification, translation] : shader->translations()) {
++          if (static_cast<MetalShader::MetalTranslation*>(translation)
++                  ->is_ready()) {
++            std::vector<uint8_t>().swap(
++                TranslatedBinaryAccess::Get(*translation));
++          }
++        }
++      }
++      // The allocator keeps freed pages, which count against the app's limit.
++      malloc_zone_pressure_relief(nullptr, 0);
++      CreateStoredPipelines(stored_descriptions);
++      AwaitAsyncCompiles();
++      malloc_zone_pressure_relief(nullptr, 0);
++    }
+     compile_activity.storage_loading = false;
+   }
+   XELOGI("Metal pipeline storage: stored pipelines {} in {} ms",
+@@ -2986,7 +3080,11 @@
+                                   ? kPipelinePriorityStored
+                                   : kPipelinePriorityStoredDepthOnly;
+     PipelineCompileStatus proven_status = PipelineCompileStatus::kFailed;
+-    auto* proven = AcquirePipelineState(proven_request, true, &proven_status);
++    MTL::RenderPipelineState* proven;
++    {
++      BuildBehindDraw behind;
++      proven = AcquirePipelineState(proven_request, true, &proven_status);
++    }
+     if (proven) {
+       if (exact_depth_function) {
+         exact_depth_function->release();
+@@ -3014,12 +3112,21 @@
+           general_request.pipeline_key != request.pipeline_key
+               ? FindBuiltPipelineState(general_request.pipeline_key)
+               : nullptr;
++      if (!general && general_request.pipeline_key != request.pipeline_key &&
++          !cvars::async_shader_compilation && creation_queue_.has_threads()) {
++        // This draw waits for a pipeline either way. Waiting for the general
++        // one covers every other finite multiply state of the pair too.
++        general = AcquirePipelineState(general_request, false, nullptr);
++      }
+       if (general) {
+         uint64_t pending_key = last_pending_pipeline_key_;
+         PipelineCompileRequest exact_request = request;
+         exact_request.priority = kPipelinePriorityStored;
+         PipelineCompileStatus exact_status = PipelineCompileStatus::kFailed;
+-        AcquirePipelineState(exact_request, true, &exact_status);
++        {
++          BuildBehindDraw behind;
++          AcquirePipelineState(exact_request, true, &exact_status);
++        }
+         last_pending_pipeline_key_ = pending_key;
+         ++finite_multiply_general_draws_;
+         if (ShouldLogRateLimited(finite_multiply_general_last_log_ns_,

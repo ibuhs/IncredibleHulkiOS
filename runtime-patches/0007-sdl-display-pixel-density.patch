@@ -1,0 +1,29 @@
+diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
+index c4e0989..eed2f40 100644
+--- a/src/ui/sdl3/sdl3_ui_driver.cpp
++++ b/src/ui/sdl3/sdl3_ui_driver.cpp
+@@ -486,7 +486,10 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
+   if (s.window) {
+     return Err(ErrorCategory::kRuntime, "a window is already open");
+   }
+-  SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
++  SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN;
++  if (high_pixel_density.Get()) {
++    flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
++  }
+ #if REX_PLATFORM_LINUX
+   if (config.vulkan_surface) {
+     flags |= SDL_WINDOW_VULKAN;
+diff --git a/src/ui/sdl3/sdl3_ui_driver.h b/src/ui/sdl3/sdl3_ui_driver.h
+index 81f99ad..05d03ec 100644
+--- a/src/ui/sdl3/sdl3_ui_driver.h
++++ b/src/ui/sdl3/sdl3_ui_driver.h
+@@ -28,6 +28,8 @@ class SDL3UIDriver final : public IUIDriver, public SettingOwner {
+  public:
+   REX_SETTING(std::string, video_driver, "",
+               "SDL video driver, empty for SDL's default; dummy runs with no display", kInitOnly);
++  REX_SETTING(bool, high_pixel_density, true,
++              "Render the window at the display's native pixel density", kInitOnly);
+ 
+   SDL3UIDriver();
+   ~SDL3UIDriver() override;

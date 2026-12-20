@@ -1,0 +1,24 @@
+diff --git a/src/gpu/xenos/draw_state.cpp b/src/gpu/xenos/draw_state.cpp
+index b72912d..7483de0 100644
+--- a/src/gpu/xenos/draw_state.cpp
++++ b/src/gpu/xenos/draw_state.cpp
+@@ -713,6 +713,19 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+       settings.half_pixel_offset.Get() &&
+       regs.Get<xenos::reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero;
+   i32 exp_bias = is_depth ? 0 : rb_copy_dest_info.copy_dest_exp_bias;
++  if (!is_depth && dest_format_info.fixed &&
++      (rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kUnsignedInteger ||
++       rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kSignedInteger)) {
++    // An integer destination stores value * 2^bias as an integer rather than as a normalized
++    // fraction. The resolve shaders write normalized values, so the component width moves into the
++    // bias. A title reading a 7e3 target back as raw bits (k_2_10_10_10 source, bias 10) then gets
++    // a bias of 0 and the exact bits.
++    u32 integer_bits = 0;
++    for (u8 component_bits : dest_format_info.component_bits) {
++      integer_bits = std::max(integer_bits, static_cast<u32>(component_bits));
++    }
++    exp_bias = std::max(exp_bias - static_cast<i32>(integer_bits), static_cast<i32>(-32));
++  }
+   ResolveEDRAMLayout depth_edram_info;
+   depth_edram_info.packed = 0;
+   if (is_depth || rb_copy_control.depth_clear_enable) {

@@ -1,0 +1,85 @@
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index eab5887..95e6d14 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -36,6 +36,23 @@
+ 
+ #include "gpu/xenos/host/present_policy.h"
+ 
++#if defined(__APPLE__)
++#include <dlfcn.h>
++namespace {
++// An iOS host exports this flag and sets it while the app is not active. iOS fails GPU work
++// submitted from the background, which loses the device.
++bool HostGpuPaused() {
++  static const std::atomic<int>* const flag =
++      static_cast<const std::atomic<int>*>(dlsym(RTLD_DEFAULT, "rex_host_gpu_paused"));
++  return flag && flag->load(std::memory_order_relaxed) != 0;
++}
++}  // namespace
++#else
++namespace {
++bool HostGpuPaused() { return false; }
++}  // namespace
++#endif
++
+ namespace rex {
+ namespace gpu {
+ namespace vulkan {
+@@ -956,6 +973,9 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+ }
+ 
+ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers) {
++  if (HostGpuPaused()) {
++    return PaintResult::kNotPresented;
++  }
+   u64 current_paint_submission_index = paint_context_.submission_tracker.GetCurrentSubmission();
+   u64 paint_submission_count = static_cast<u64>(paint_context_.submissions.size());
+   if (current_paint_submission_index >= paint_submission_count) {
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index bf78dc7..8c4f799 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -12,6 +12,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <chrono>
++#include <thread>
+ #include <bit>
+ #include <cstdint>
+ #include <cstring>
+@@ -54,6 +56,23 @@
+ 
+ static_assert(GLSLANG_VERSION_MAJOR == 11);
+ 
++#if defined(__APPLE__)
++#include <dlfcn.h>
++namespace {
++// An iOS host exports this flag and sets it while the app is not active. iOS fails GPU work
++// submitted from the background, which loses the device.
++bool HostGpuPaused() {
++  static const std::atomic<int>* const flag =
++      static_cast<const std::atomic<int>*>(dlsym(RTLD_DEFAULT, "rex_host_gpu_paused"));
++  return flag && flag->load(std::memory_order_relaxed) != 0;
++}
++}  // namespace
++#else
++namespace {
++bool HostGpuPaused() { return false; }
++}  // namespace
++#endif
++
+ namespace rex::gpu::vulkan {
+ 
+ namespace {
+@@ -5019,6 +5038,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+ }
+ 
+ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
++  while (HostGpuPaused()) {
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++  }
+   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();

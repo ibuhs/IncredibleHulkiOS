@@ -1,0 +1,12 @@
+--- a/src/xenia/gpu/metal/metal_command_processor.cc
++++ b/src/xenia/gpu/metal/metal_command_processor.cc
+@@ -3210,6 +3210,9 @@
+   if (current_render_encoder_ || !render_target_cache_) {
+     return false;
+   }
++  // The first draw of a submission gets here before its command buffer, and with
++  // it the autorelease pool, exists: the descriptor would stay in memory.
++  EnsureCommandBufferAutoreleasePool();
+   // This only derives a descriptor. Clear consumption remains in the final
+   // BeginCommandBuffer, and any pending clear keeps the original ordering.
+   auto* desc = render_target_cache_->GetRenderPassDescriptor(1, true);

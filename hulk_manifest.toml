@@ -1,0 +1,145 @@
+template_dir = "templates"
+
+[project]
+name = "hulk"
+sdk_version = "0.13.1"
+game_root = "input"
+
+# Version 0.0.0.1, media 347A80F6. Every address below belongs to the executable whose hash is pinned
+# in disc-manifest.json. The game has no setjmp/longjmp and needs no function or jump table entries.
+[entrypoint]
+file_path = "input/default.xex"
+out_directory_path = "generated/default"
+
+# FMOD's file flags (file + 388). Its reading threads and its file thread change different bits of the
+# word with separate loads and stores, so one can bring back a bit the other has just cleared. Every
+# such store becomes an atomic change of the bits it meant to change (game_fixes.cpp).
+[[entrypoint.midasm_hook]]
+address = 0x8278DDB8
+name = "HulkFileCancel"
+registers = ["r3"]
+jump_address = 0x8278DDBC
+
+[[entrypoint.midasm_hook]]
+address = 0x8278DE20
+name = "HulkFileBusy"
+registers = ["r31"]
+jump_address = 0x8278DE24
+
+[[entrypoint.midasm_hook]]
+address = 0x8278DF98
+name = "HulkFileHalfFilled"
+registers = ["r31", "r10"]
+jump_address = 0x8278DF9C
+
+[[entrypoint.midasm_hook]]
+address = 0x8278DFD4
+name = "HulkFileReadDone"
+registers = ["r31"]
+jump_address = 0x8278DFD8
+
+[[entrypoint.midasm_hook]]
+address = 0x8278E05C
+name = "HulkFileEmptied"
+registers = ["r31"]
+jump_address = 0x8278E060
+
+[[entrypoint.midasm_hook]]
+address = 0x8278E22C
+name = "HulkFileWaiting"
+registers = ["r31"]
+jump_address = 0x8278E230
+
+[[entrypoint.midasm_hook]]
+address = 0x8278E250
+name = "HulkFileWaited"
+registers = ["r31"]
+jump_address = 0x8278E254
+
+[[entrypoint.midasm_hook]]
+address = 0x8278E278
+name = "HulkFileWantHalf"
+registers = ["r31"]
+jump_address = 0x8278E27C
+
+[[entrypoint.midasm_hook]]
+address = 0x8278E4F4
+name = "HulkFileNotBusy"
+registers = ["r31"]
+jump_address = 0x8278E4F8
+
+[[entrypoint.midasm_hook]]
+address = 0x8278F018
+name = "HulkFileCancel"
+registers = ["r31"]
+jump_address = 0x8278F01C
+
+[[entrypoint.midasm_hook]]
+address = 0x8278F45C
+name = "HulkFileClear2"
+registers = ["r11"]
+jump_address = 0x8278F460
+
+[[entrypoint.midasm_hook]]
+address = 0x827C174C
+name = "HulkFileSet8"
+registers = ["r11"]
+jump_address = 0x827C1750
+
+[[entrypoint.midasm_hook]]
+address = 0x827C1758
+name = "HulkFileClear8"
+registers = ["r11"]
+jump_address = 0x827C175C
+
+[[entrypoint.midasm_hook]]
+address = 0x827C3394
+name = "HulkFileSet8"
+registers = ["r11"]
+jump_address = 0x827C3398
+
+[[entrypoint.midasm_hook]]
+address = 0x827C33B4
+name = "HulkFileClear8"
+registers = ["r11"]
+jump_address = 0x827C33B8
+
+[[entrypoint.midasm_hook]]
+address = 0x827C3B90
+name = "HulkFileClear8"
+registers = ["r11"]
+jump_address = 0x827C3B94
+
+[[entrypoint.midasm_hook]]
+address = 0x827C3E54
+name = "HulkFileClear8"
+registers = ["r11"]
+jump_address = 0x827C3E58
+
+[[entrypoint.midasm_hook]]
+address = 0x827C4264
+name = "HulkFileClear8"
+registers = ["r11"]
+jump_address = 0x827C4268
+
+[vector_math]
+vexptefp = "exact"
+
+# Havok's worker threads mark the broad-phase structure as built with one byte (task + 28 = 2) and spin
+# on it, with no barrier on either side: the console's cores keep loads and stores in order, the
+# iPhone's do not. A fence before the store and one after each wait (game_fixes.cpp).
+[[entrypoint.midasm_hook]]
+address = 0x8253A4E8
+name = "HulkPhysicsFence"
+
+[[entrypoint.midasm_hook]]
+address = 0x8253A53C
+name = "HulkPhysicsFence"
+
+[[entrypoint.midasm_hook]]
+address = 0x8254E81C
+name = "HulkPhysicsFence"
+
+[[entrypoint.midasm_hook]]
+address = 0x82550D0C
+name = "HulkPhysicsFence"

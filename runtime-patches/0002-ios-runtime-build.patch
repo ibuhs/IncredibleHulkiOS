@@ -1,0 +1,39 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c405272..7e8d5f4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -191,6 +191,8 @@ elseif (UNIX AND NOT APPLE)
+   else ()
+     set(REX_PLATFORM "linux-${REX_TARGET_PROCESSOR}")
+   endif ()
++elseif (CMAKE_SYSTEM_NAME STREQUAL "iOS")
++  set(REX_PLATFORM "ios-arm64")
+ elseif (APPLE)
+   if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
+     set(REX_PLATFORM "mac-amd64")
+diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
+index 03c78d2..8508f86 100644
+--- a/cmake/rexglue_install.cmake
++++ b/cmake/rexglue_install.cmake
+@@ -214,7 +214,7 @@ if (APPLE)
+   )
+ endif ()
+ 
+-if (APPLE)
++if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   get_target_property(_vulkan_loader_path Vulkan::Vulkan IMPORTED_LOCATION)
+   get_filename_component(_vulkan_loader_path "${_vulkan_loader_path}" REALPATH)
+   install(
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index e90cd21..8c1fef9 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -201,7 +201,7 @@ target_include_directories(
+ # other platform needs the SDK to build. macOS needs Vulkan 1.4 at run time, and 1.4.328 is the
+ # first SDK with MoltenVK 1.4.0, the first MoltenVK that reports 1.4. The SDKs from 1.4.304 to
+ # 1.4.313 include MoltenVK 1.2.11, and 1.4.321 includes 1.3.0.
+-if (APPLE)
++if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   find_file(
+     _moltenvk_dylib libMoltenVK.dylib
+     HINTS ENV VULKAN_SDK

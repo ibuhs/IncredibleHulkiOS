@@ -1,0 +1,35 @@
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index 27c3401..2b80b76 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -13,6 +13,7 @@
+ #include <atomic>
+ #include <bit>
+ #include <chrono>
++#include <ctime>
+ #include <cstddef>
+ #include <cstring>
+ #include <memory>
+@@ -363,6 +364,22 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, MappedU64 in
+ u32 NtYieldExecution_entry() {
+   KernelThread::CheckStop();
+   KernelThread::WriteKernelTime();
++#if defined(__APPLE__)
++  // Titles with idle job workers call this in a tight loop. With a free core the host yield returns
++  // at once, so each idle worker burns a whole core and a phone throttles. A thread that keeps
++  // yielding with no work in between sleeps briefly instead.
++  thread_local u64 last_yield_ns = 0;
++  thread_local u32 yield_streak = 0;
++  u64 now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  yield_streak = now_ns - last_yield_ns < 20000 ? yield_streak + 1 : 0;
++  if (yield_streak >= 32) {
++    timespec idle = {0, yield_streak >= 256 ? 250000 : 60000};
++    nanosleep(&idle, nullptr);
++    last_yield_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    return X_STATUS_SUCCESS;
++  }
++  last_yield_ns = now_ns;
++#endif
+   rex::platform::MaybeYield();
+   return X_STATUS_SUCCESS;
+ }

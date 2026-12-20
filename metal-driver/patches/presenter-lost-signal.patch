@@ -1,0 +1,36 @@
+--- a/src/xenia/ui/metal/metal_presenter.mm
++++ b/src/xenia/ui/metal/metal_presenter.mm
+@@ -1315,6 +1315,14 @@
+   if (submission_out) {
+     *submission_out = 0;
+   }
++
++  // The command processor's thread calls this between submissions, with no
++  // autorelease pool in place: without one the command buffer, encoders and
++  // descriptors of every frame stay in memory.
++  struct FramePool {
++    NSAutoreleasePool* pool = [[NSAutoreleasePool alloc] init];
++    ~FramePool() { [pool drain]; }
++  } frame_pool;
+ 
+   id<MTLCommandBuffer> copy_command_buffer = [command_queue_ commandBuffer];
+   if (!copy_command_buffer) {
+@@ -1333,7 +1341,17 @@
+       *submission_out = submission_id;
+     }
+     if (shared_event_) {
+-      [copy_command_buffer encodeSignalEvent:(id<MTLSharedEvent>)shared_event_ value:submission_id];
++      id<MTLSharedEvent> shared_event = (id<MTLSharedEvent>)shared_event_;
++      [copy_command_buffer encodeSignalEvent:shared_event value:submission_id];
++      // A command buffer the system refuses (iOS does, from an app in the
++      // background) never signals, and a paint waiting for it on this queue
++      // would hold up the queue forever.
++      [copy_command_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
++        if (completed.status != MTLCommandBufferStatusCompleted &&
++            shared_event.signaledValue < submission_id) {
++          shared_event.signaledValue = submission_id;
++        }
++      }];
+     }
+ 
+     [copy_command_buffer commit];

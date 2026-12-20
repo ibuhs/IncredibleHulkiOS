@@ -1,0 +1,13 @@
+{
+  "title": "The Incredible Hulk",
+  "title_id": "534507F1",
+  "version": "0.0.0.1",
+  "discs": {
+    "1": {
+      "media_id": "347A80F6",
+      "executables": {
+        "default.xex": "0d99a3df3d4947d2af0c85971e9ffe894fc4aa96d115c41c8b3226f139a8d5ad"
+      }
+    }
+  }
+}

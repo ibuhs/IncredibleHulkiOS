@@ -1,0 +1,125 @@
+diff --git a/include/rex/platform/native_window.h b/include/rex/platform/native_window.h
+index c30344a..da5c6e4 100644
+--- a/include/rex/platform/native_window.h
++++ b/include/rex/platform/native_window.h
+@@ -21,12 +21,13 @@ struct NativeWindow {
+     kCocoa,   /**< window is an NSWindow pointer and layer a CAMetalLayer pointer. */
+     kWayland, /**< window is a wl_surface pointer and display a wl_display pointer. */
+     kX11,     /**< window is an X11 Window id stored as an integer and display a Display pointer. */
++    kUIKit,   /**< window is a UIWindow pointer and layer a CAMetalLayer pointer. */
+   };
+   Type type = Type::kNone;
+   void* window = nullptr;
+   /** The display connection. Null on Win32 and Cocoa. */
+   void* display = nullptr;
+-  /** The CAMetalLayer on Cocoa. Created on first request and owned by the window. */
++  /** The CAMetalLayer on Cocoa and UIKit. Created on first request and owned by the window. */
+   void* layer = nullptr;
+   /** The SDL_Window of an SDL backed window on every platform, otherwise null. */
+   void* sdl = nullptr;
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 958fff9..b9dcb97 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -197,6 +197,17 @@ target_link_libraries(
+           rex-vulkan-headers
+ )
+ 
++if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
++  set(REXGLUE_IOS_MOLTENVK_LIBRARY "" CACHE FILEPATH "MoltenVK static iOS device library")
++  if (NOT EXISTS "${REXGLUE_IOS_MOLTENVK_LIBRARY}")
++    message(FATAL_ERROR "Set REXGLUE_IOS_MOLTENVK_LIBRARY to the ios-arm64 libMoltenVK.a")
++  endif ()
++  target_link_libraries(rexgpu-xenos-vulkan PRIVATE
++    "${REXGLUE_IOS_MOLTENVK_LIBRARY}"
++    "-framework Foundation" "-framework Metal" "-framework QuartzCore"
++    "-framework CoreGraphics" "-framework IOSurface" "-framework UIKit")
++endif ()
++
+ if (REXGLUE_GPU_D3D12)
+   rexgpu_xenos_library(
+     rexgpu-xenos-d3d12 gpu-xenos-d3d12 "ReXGlue Xenos GPU emulation on Direct3D 12"
+diff --git a/src/gpu/xenos/host/surface.cpp b/src/gpu/xenos/host/surface.cpp
+index e902a8a..adae5ba 100644
+--- a/src/gpu/xenos/host/surface.cpp
++++ b/src/gpu/xenos/host/surface.cpp
+@@ -17,6 +17,7 @@ Surface::TypeIndex NativeSurface::GetType() const {
+     case NativeWindow::Type::kX11:
+       return kTypeIndexXCBWindow;
+     case NativeWindow::Type::kCocoa:
++    case NativeWindow::Type::kUIKit:
+       return kTypeIndexCAMetalLayer;
+     default:
+       return kTypeIndexWin32HWND;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+index d2f5437..d8bbc28 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+@@ -23,7 +23,11 @@
+ #include "gpu/xenos/host/vulkan/vulkan_objects.h"
+ #include "gpu/xenos/host/vulkan/vulkan_to_string.h"
+ 
+-#if REX_PLATFORM_MAC
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++// api.h omits Vulkan entry-point declarations for dynamic desktop loaders.
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance, const char*);
++extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance, const VkAllocationCallbacks*);
++#elif REX_PLATFORM_MAC
+ #include "vulkan_moltenvk.h"
+ #endif
+ 
+@@ -41,6 +45,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   Functions& ifn = vulkan_instance->functions_;
+ 
+   bool functions_loaded = true;
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++  ifn.vkGetInstanceProcAddr = &::vkGetInstanceProcAddr;
++  ifn.vkDestroyInstance = &::vkDestroyInstance;
++#else
+   bool loader_loaded = false;
+ #if REX_PLATFORM_MAC
+   const MacOSVulkanRuntimePaths macos_runtime_paths = DetectMacOSVulkanRuntimePaths();
+@@ -83,6 +91,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   REX_VK_LOAD_LOADER_FUNCTION(vkGetInstanceProcAddr);
+   REX_VK_LOAD_LOADER_FUNCTION(vkDestroyInstance);
+ #undef REX_VK_LOAD_LOADER_FUNCTION
++#endif
+   if (!functions_loaded) {
+     REXUI_FAIL(nullptr, "Failed to get Vulkan loader function pointers");
+   }
+diff --git a/src/ui/sdl3/sdl3_ui_driver.cpp b/src/ui/sdl3/sdl3_ui_driver.cpp
+index 66350ba..c4e0989 100644
+--- a/src/ui/sdl3/sdl3_ui_driver.cpp
++++ b/src/ui/sdl3/sdl3_ui_driver.cpp
+@@ -427,7 +427,11 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
+   std::string driver = video_driver.Get();
+ #if REX_PLATFORM_MAC
+   if (driver.empty()) {
++#if TARGET_OS_IOS
++    driver = "uikit";
++#else
+     driver = "cocoa";
++#endif
+   }
+ #endif
+   if (!driver.empty()) {
+@@ -707,9 +711,16 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
+     result.window = hwnd;
+     return result;
+   }
+-  if (void* ns = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr)) {
+-    result.type = NativeWindow::Type::kCocoa;
+-    result.window = ns;
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++  constexpr const char* apple_window_property = SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER;
++  constexpr auto apple_window_type = NativeWindow::Type::kUIKit;
++#else
++  constexpr const char* apple_window_property = SDL_PROP_WINDOW_COCOA_WINDOW_POINTER;
++  constexpr auto apple_window_type = NativeWindow::Type::kCocoa;
++#endif
++  if (void* window = SDL_GetPointerProperty(props, apple_window_property, nullptr)) {
++    result.type = apple_window_type;
++    result.window = window;
+ #if REX_PLATFORM_MAC
+     State& mutable_state = *state_;
+     if (!mutable_state.metal_view) {

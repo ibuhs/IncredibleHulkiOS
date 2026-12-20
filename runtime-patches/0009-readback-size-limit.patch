@@ -1,0 +1,29 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -4233,6 +4233,12 @@
+   ReadbackResolveMode readback_mode =
+       GetReadbackResolveMode(GetVulkanSettings().readback_resolve.Get());
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
++    return true;
++  }
++  // A title that reads back only small images, such as an occlusion depth buffer, does not need
++  // every full screen resolve copied to the CPU each frame.
++  if (i32 max_kb = GetXenosSettings().readback_resolve_max_kb.Get();
++      max_kb > 0 && written_length > static_cast<u32>(max_kb) * 1024) {
+     return true;
+   }
+ 
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -33,6 +33,9 @@
+   REX_SETTING(std::string, readback_resolve, "none",
+               "Controls CPU readback of render to texture resolve results",
+               Allowed("none", "fast", "some", "full"));
++  REX_SETTING(i32, readback_resolve_max_kb, 0,
++              "Largest resolve in kilobytes that is read back to the CPU, 0 reads back every size",
++              Range{0, 1048576});
+   REX_SETTING(bool, readback_memexport, true,
+               "Enable CPU readback of shader memexport writes. Keeps guest memory coherent and "
+               "adds GPU and CPU sync cost");

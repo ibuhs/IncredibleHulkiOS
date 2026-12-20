@@ -1,0 +1,27 @@
+--- a/src/xenia/gpu/metal/metal_pipeline_archive.cc
++++ b/src/xenia/gpu/metal/metal_pipeline_archive.cc
+@@ -400,8 +400,22 @@
+     });
+   }
+   const size_t parts_before = parts_.size();
+-  const size_t left_out = WriteParts(additions, 0, additions.size());
+-  ReleasePending(pipelines);
++  // One part at a time, each reopened mapped before the next is collected: a
++  // collecting archive holds what it compiled in memory, which for a store of
++  // ten thousand pipelines came to 800 MB. A save cut short keeps its parts.
++  constexpr size_t kPipelinesPerPart = 1000;
++  size_t left_out = 0;
++  for (size_t begin = 0; begin < additions.size();
++       begin += kPipelinesPerPart) {
++    const size_t end = std::min(begin + kPipelinesPerPart, additions.size());
++    NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
++    left_out += WriteParts(additions, begin, end);
++    pool->release();
++    for (size_t i = begin; i < end; ++i) {
++      pipelines[i]->release();
++    }
++  }
++  pipelines.clear();
+   const uint64_t ms = (xe::Clock::QueryHostTickCount() - start_ticks) * 1000 /
+                       xe::Clock::QueryHostTickFrequency();
+   uintmax_t bytes = 0;

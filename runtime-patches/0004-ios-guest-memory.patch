@@ -1,0 +1,79 @@
+--- a/src/base/memory_posix.cpp
++++ b/src/base/memory_posix.cpp
+@@ -14,6 +14,7 @@
+ #include <array>
+ #include <cerrno>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstdio>
+ #include <cstring>
+ #include <functional>
+@@ -61,6 +62,7 @@
+ namespace rex {
+ namespace memory {
+ 
++#if !defined(TARGET_OS_IOS) || !TARGET_OS_IOS
+ /** Builds a shm_open name from a path, hashing long names on macOS (31 character limit). */
+ static std::string BuildSHMName(const std::filesystem::path& path) {
+   std::string name = path.string();
+@@ -82,6 +84,7 @@
+ #endif
+   return name;
+ }
++#endif
+ 
+ #if REX_PLATFORM_ANDROID
+ static void* libandroid_;
+@@ -336,8 +339,8 @@
+ #endif
+ }
+ 
+-FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+-                                          PageAccess access, [[maybe_unused]] bool commit) {
++FileMappingHandle CreateFileMappingHandle([[maybe_unused]] const std::filesystem::path& path, size_t length,
++                                          [[maybe_unused]] PageAccess access, [[maybe_unused]] bool commit) {
+ #if REX_PLATFORM_ANDROID
+   if (android_ASharedMemory_create_) {
+     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
+@@ -357,6 +360,28 @@
+     return kFileMappingHandleInvalid;
+   }
+   return ashmem_fd;
++#elif defined(TARGET_OS_IOS) && TARGET_OS_IOS
++  // The iOS app sandbox restricts named POSIX shared memory. All guest views
++  // can share a file descriptor backed by a sparse file in the app container.
++  std::error_code error;
++  const auto directory = std::filesystem::temp_directory_path(error);
++  if (error) {
++    REXSYS_ERROR("Unable to find the app temporary directory: {}", error.message());
++    return kFileMappingHandleInvalid;
++  }
++  std::string backing_path = (directory / "rexglue-memory.XXXXXX").string();
++  const int fd = mkstemp(backing_path.data());
++  if (fd < 0) {
++    REXSYS_ERROR("Unable to create the temporary guest backing file: {}", strerror(errno));
++    return kFileMappingHandleInvalid;
++  }
++  // Views keep the descriptor alive. Unlink now so the file cannot outlive the app.
++  if (unlink(backing_path.c_str()) != 0 || ftruncate(fd, static_cast<off_t>(length)) != 0) {
++    REXSYS_ERROR("Unable to initialize the temporary guest backing file: {}", strerror(errno));
++    close(fd);
++    return kFileMappingHandleInvalid;
++  }
++  return fd;
+ #else
+   int oflag;
+   switch (access) {
+@@ -422,9 +447,10 @@
+ #endif
+ }
+ 
+-void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
++void CloseFileMappingHandle(FileMappingHandle handle,
++                            [[maybe_unused]] const std::filesystem::path& path) {
+   close(handle);
+-#if !REX_PLATFORM_ANDROID
++#if !REX_PLATFORM_ANDROID && (!defined(TARGET_OS_IOS) || !TARGET_OS_IOS)
+   auto full_path = BuildSHMName(path);
+   shm_unlink(full_path.c_str());
+ #endif

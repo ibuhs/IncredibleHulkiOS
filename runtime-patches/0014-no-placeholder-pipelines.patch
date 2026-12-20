@@ -1,0 +1,74 @@
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index 751f808..8a5e4b8 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -536,6 +536,10 @@ void VulkanPipelineCache::EndSubmission() {
+     }
+     if (startup_loading) {
+       creation_request_cond_.notify_one();
++    } else if (command_processor_.GetXenosSettings().async_shader_compilation.Get()) {
++      // Draws whose pipeline is not ready were skipped, so this submission does not use any
++      // pipeline still being created. Waiting here would stall the frame for the whole compile.
++      creation_request_cond_.notify_all();
+     } else {
+       CreateQueuedPipelinesOnProcessorThread();
+       bool await_creation_completion_event;
+@@ -881,6 +885,17 @@ bool VulkanPipelineCache::ConfigurePipeline(
+   auto it = pipelines_.find(description);
+   if (it != pipelines_.end()) {
+     VkPipeline found_pipeline = it->second.pipeline.load(std::memory_order_acquire);
++    if (found_pipeline == VK_NULL_HANDLE &&
++        it->second.is_placeholder.load(std::memory_order_acquire)) {
++      // Still being created on a creation thread. The caller skips the draw.
++      last_pipeline_ = &*it;
++      pipeline_out = VK_NULL_HANDLE;
++      pipeline_layout_out = nullptr;
++      if (pipeline_handle_out) {
++        *pipeline_handle_out = &it->second;
++      }
++      return true;
++    }
+     if (found_pipeline == VK_NULL_HANDLE) {
+       PipelineCreationArguments creation_arguments;
+       if (!TryGetPipelineCreationArgumentsForDescription(description, &*it, creation_arguments) ||
+@@ -911,21 +926,16 @@ bool VulkanPipelineCache::ConfigurePipeline(
+   bool queued_async_creation = false;
+   if (use_async) {
+     creation_arguments_real.priority = async_priority;
+-    PipelineCreationArguments creation_arguments_placeholder;
+-    if (TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
+-                                                      creation_arguments_placeholder, true)) {
+-      pipeline.second.is_placeholder.store(true, std::memory_order_release);
+-      if (CreatePipeline(creation_arguments_placeholder, placeholder_pixel_shader_)) {
+-        {
+-          std::lock_guard<std::mutex> lock(creation_request_lock_);
+-          creation_queue_.push(creation_arguments_real);
+-        }
+-        creation_request_cond_.notify_one();
+-        queued_async_creation = true;
+-      } else {
+-        pipeline.second.is_placeholder.store(false, std::memory_order_release);
+-      }
++    // Draws with a pipeline that is not ready are skipped, so nothing is ever drawn with a
++    // placeholder. Creating one here would compile a second pipeline on the render thread, which
++    // is the stall asynchronous creation is meant to avoid. Only mark the entry as pending.
++    pipeline.second.is_placeholder.store(true, std::memory_order_release);
++    {
++      std::lock_guard<std::mutex> lock(creation_request_lock_);
++      creation_queue_.push(creation_arguments_real);
+     }
++    creation_request_cond_.notify_one();
++    queued_async_creation = true;
+   }
+ 
+   if (!queued_async_creation && !CreatePipeline(creation_arguments_real)) {
+@@ -954,7 +964,8 @@ bool VulkanPipelineCache::ConfigurePipeline(
+   if (pipeline_handle_out) {
+     *pipeline_handle_out = &pipeline.second;
+   }
+-  return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
++  return queued_async_creation ||
++         (pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr);
+ }
+ 
+ bool VulkanPipelineCache::IsCreatingPipelines() const {

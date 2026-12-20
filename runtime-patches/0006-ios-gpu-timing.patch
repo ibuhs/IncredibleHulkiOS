@@ -1,0 +1,186 @@
+diff --git a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+index 969e7e0..55a2145 100644
+--- a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
++++ b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+@@ -34,6 +34,8 @@ REX_VK_FUNCTION(vkCmdEndQuery)
+ REX_VK_FUNCTION(vkCmdPipelineBarrier)
+ REX_VK_FUNCTION(vkCmdPushConstants)
+ REX_VK_FUNCTION(vkCmdResetQueryPool)
++REX_VK_FUNCTION(vkCmdWriteTimestamp)
++REX_VK_FUNCTION(vkGetQueryPoolResults)
+ REX_VK_FUNCTION(vkCmdSetBlendConstants)
+ REX_VK_FUNCTION(vkCmdSetDepthBias)
+ REX_VK_FUNCTION(vkCmdSetScissor)
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index b71d83f..63dd858 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <bit>
+ #include <cstdint>
+ #include <cstring>
+@@ -57,6 +58,8 @@ namespace rex::gpu::vulkan {
+ 
+ namespace {
+ 
++std::atomic<u64> gpu_busy_nanoseconds{0};
++
+ constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
+     /* .maxLights = */ 32,
+     /* .maxClipPlanes = */ 6,
+@@ -699,6 +702,70 @@ bool VulkanCommandProcessor::CompileGLSLToSPIRV(VkShaderStageFlagBits stage,
+   return CompileGLSLToSPIRVInternal(glslang_stage, source, spirv_out, error_out);
+ }
+ 
++extern "C" __attribute__((visibility("default"))) u64 ReXGpuBusyNanoseconds() {
++  return gpu_busy_nanoseconds.load(std::memory_order_relaxed);
++}
++
++void VulkanCommandProcessor::InitializeGpuTiming() {
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++  const auto* device = GetVulkanDevice();
++  const auto& instance = device->GetVulkanInstance()->GetFunctions();
++  const VkPhysicalDevice physical = device->GetPhysicalDevice();
++  u32 count = 0;
++  instance.vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
++  std::vector<VkQueueFamilyProperties> queues(count);
++  instance.vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, queues.data());
++  const u32 family = device->GetQueueFamilyGraphicsCompute();
++  if (family >= count || queues[family].timestampValidBits == 0) {
++    return;
++  }
++  VkPhysicalDeviceProperties properties{};
++  instance.vkGetPhysicalDeviceProperties(physical, &properties);
++  VkQueryPoolCreateInfo info{};
++  info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++  info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++  info.queryCount = kGpuTimingSlots * 2;
++  const auto& functions = device->GetFunctions();
++  if (functions.vkCreateQueryPool(device->GetDevice(), &info, nullptr, &gpu_timing_pool_) ==
++      VK_SUCCESS) {
++    gpu_timestamp_period_ = properties.limits.timestampPeriod;
++    gpu_timed_through_ = 0;
++    gpu_timing_read_ = gpu_timing_write_ = 0;
++    gpu_timing_submissions_.fill(0);
++  } else {
++    gpu_timing_pool_ = VK_NULL_HANDLE;
++  }
++#endif
++}
++
++void VulkanCommandProcessor::CollectGpuTimings() {
++  if (gpu_timing_pool_ == VK_NULL_HANDLE) {
++    return;
++  }
++  const auto* device = GetVulkanDevice();
++  const auto& functions = device->GetFunctions();
++  while (gpu_timing_submissions_[gpu_timing_read_] != 0 &&
++         gpu_timing_submissions_[gpu_timing_read_] <= GetCompletedSubmission()) {
++    u64 timestamps[2] = {};
++    if (functions.vkGetQueryPoolResults(device->GetDevice(), gpu_timing_pool_,
++                                        gpu_timing_read_ * 2, 2, sizeof(timestamps), timestamps,
++                                        sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
++        timestamps[1] > timestamps[0]) {
++      // Overlapping work on the graphics queue only occupies the GPU once.
++      if (timestamps[1] < gpu_timed_through_) {
++        gpu_timed_through_ = 0;
++      }
++      const u64 start = std::max(timestamps[0], gpu_timed_through_);
++      const auto duration = static_cast<u64>(static_cast<f64>(timestamps[1] - start) *
++                                              gpu_timestamp_period_);
++      gpu_busy_nanoseconds.fetch_add(duration, std::memory_order_relaxed);
++      gpu_timed_through_ = timestamps[1];
++    }
++    gpu_timing_submissions_[gpu_timing_read_] = 0;
++    gpu_timing_read_ = (gpu_timing_read_ + 1) % kGpuTimingSlots;
++  }
++}
++
+ bool VulkanCommandProcessor::SetupContext() {
+   if (!CommandProcessor::SetupContext()) {
+     REXGPU_FAIL(false, "Failed to initialize base command processor context");
+@@ -710,6 +777,8 @@ bool VulkanCommandProcessor::SetupContext() {
+   const VkDevice device = vulkan_device->GetDevice();
+   const gpu::vulkan::VulkanDevice::Properties& device_properties = vulkan_device->GetProperties();
+ 
++  InitializeGpuTiming();
++
+   // The vertex stage stays for manual index or factor fetch without fullDrawIndexUint32.
+   guest_shader_pipeline_stages_ =
+       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+@@ -1754,6 +1823,11 @@ void VulkanCommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
+   InvalidateAllVertexBufferResidency();
+   ShutdownOcclusionQueryResources();
++  if (gpu_timing_pool_ != VK_NULL_HANDLE) {
++    const auto* device = GetVulkanDevice();
++    device->GetFunctions().vkDestroyQueryPool(device->GetDevice(), gpu_timing_pool_, nullptr);
++    gpu_timing_pool_ = VK_NULL_HANDLE;
++  }
+ 
+   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+@@ -4733,6 +4807,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
+   submissions_in_flight_fences_.erase(submissions_in_flight_fences_.cbegin(),
+                                       submissions_in_flight_fences_awaited_end);
+   submission_completed_ += fences_awaited;
++  CollectGpuTimings();
+ 
+   while (!submissions_in_flight_semaphores_.empty()) {
+     const auto& semaphore_submission = submissions_in_flight_semaphores_.front();
+@@ -5081,7 +5156,19 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     if (dfn.vkBeginCommandBuffer(command_buffer.buffer, &command_buffer_begin_info) != VK_SUCCESS) {
+       REXGPU_FAIL(false, "Failed to begin a Vulkan command buffer");
+     }
++    const u32 timing_slot = gpu_timing_write_;
++    const bool time_submission = gpu_timing_pool_ != VK_NULL_HANDLE &&
++                                 gpu_timing_submissions_[timing_slot] == 0;
++    if (time_submission) {
++      dfn.vkCmdResetQueryPool(command_buffer.buffer, gpu_timing_pool_, timing_slot * 2, 2);
++      dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                              gpu_timing_pool_, timing_slot * 2);
++    }
+     deferred_command_buffer_.Execute(command_buffer.buffer);
++    if (time_submission) {
++      dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                              gpu_timing_pool_, timing_slot * 2 + 1);
++    }
+     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
+       REXGPU_FAIL(false, "Failed to end a Vulkan command buffer");
+     }
+@@ -5124,6 +5211,10 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+       return false;
+     }
+     u64 submission_current = GetCurrentSubmission();
++    if (time_submission) {
++      gpu_timing_submissions_[timing_slot] = submission_current;
++      gpu_timing_write_ = (timing_slot + 1) % kGpuTimingSlots;
++    }
+     current_submission_wait_stage_masks_.clear();
+     for (VkSemaphore semaphore : current_submission_wait_semaphores_) {
+       submissions_in_flight_semaphores_.emplace_back(submission_current, semaphore);
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 4285f28..bcdea46 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -536,6 +536,16 @@ class VulkanCommandProcessor : public CommandProcessor {
+   std::vector<VkFence> submissions_in_flight_fences_;
+   std::deque<std::pair<u64, VkSemaphore>> submissions_in_flight_semaphores_;
+ 
++  void InitializeGpuTiming();
++  void CollectGpuTimings();
++  static constexpr u32 kGpuTimingSlots = 64;
++  VkQueryPool gpu_timing_pool_ = VK_NULL_HANDLE;
++  std::array<u64, kGpuTimingSlots> gpu_timing_submissions_{};
++  u32 gpu_timing_read_ = 0;
++  u32 gpu_timing_write_ = 0;
++  f64 gpu_timestamp_period_ = 0.0;
++  u64 gpu_timed_through_ = 0;
++
+   static constexpr u32 kMaxFramesInFlight = 3;
+   bool frame_open_ = false;
+   bool frame_used_async_placeholder_pipeline_ = false;
