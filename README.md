@@ -16,7 +16,7 @@ The game is also in [Xenith](https://github.com/ibuhs/Xenith), one app for all o
 | --- | --- |
 | macOS | Logos, movies, title, menus, a new game through the first mission, open-world Manhattan, and a save continued after a relaunch. All 80 missions of the game's own list and the six levels, the multiplayer arenas included, were opened and played for about a minute each by a script |
 | Xenith on macOS | Started twice in one process with Assassin's Creed III in between. Each start returned to the library |
-| iPhone Duo | Installed with its disc image; not opened |
+| iPhone Duo | One session of 6 minutes 48 seconds, the first launch: 30 FPS in play, no crash |
 | Disc | The executable's hash verified |
 
 ### Known issues
@@ -153,6 +153,20 @@ In Settings, **Background shader compilation** takes effect after fully closing 
 
 The game runs at its own cap of 30 frames per second.
 
+On an iPhone Duo, first launch, 6 minutes 48 seconds, thermal level 1:
+
+| Measurement | Result |
+| --- | --- |
+| Last 32 windows of 300 frames, about 5 minutes 20 seconds | Mean 29.98 FPS; 31 at 29.9 or more, the lowest 29.7 |
+| Longest frame in those windows | 134 ms; 4 of 9,600 frames over 50 ms |
+| The 7 windows before them, with startup and two short interruptions | 25.1–30.0 FPS |
+| GPU busy in the last 32 windows | 23–43% |
+| Processor | 0.5–0.8 cores busy in most samples |
+| Memory | At most 1.2 GB used, 2.2 GB left |
+| Building the 678 stored pipelines, first launch | 5.6 s |
+
+The app left the foreground twice for about a second and returned to 30 FPS. A longer stay in the background was not tried on the phone.
+
 On an Apple Silicon Mac, muted, three copies of the game played all missions and levels at the same time for about 55 minutes. Their 842 windows of 300 frames, loading included, averaged 29.5 FPS, and 746 of them measured 29.5 FPS or more. Alone, the first mission measured 29.6–30.0 FPS and the city 29.7–30.0 FPS, with the GPU 7–15% busy.
 
 ## Technical notes
@@ -183,7 +197,7 @@ Requests for XAudio buffers are spaced 5 ms apart, empty controller ports are as
 
 ### Shader compilation
 
-The app merges bundled recordings into its cache and displays **Preparing shaders** while Metal builds stored pipelines. A previously unseen shader can pause the game on first use. The store recorded so far holds 515 shaders and 678 pipelines, all from the Mac. On macOS it is under `~/Library/Caches/rexgpu-xenos-metal/shaders/shareable/`. Use [the merge tool](tools/merge_shader_store.py) with only this title's recordings. Keep the files private because they contain game code.
+The app merges bundled recordings into its cache and displays **Preparing shaders** while Metal builds stored pipelines. A previously unseen shader can pause the game on first use. The store recorded so far holds 521 shaders and 684 pipelines. The phone session added 6 of each to the Mac's recording. On macOS it is under `~/Library/Caches/rexgpu-xenos-metal/shaders/shareable/`. Use [the merge tool](tools/merge_shader_store.py) with only this title's recordings. Keep the files private because they contain game code.
 
 ### Opening missions for testing
 
